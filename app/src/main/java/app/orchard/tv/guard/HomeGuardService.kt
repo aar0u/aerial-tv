@@ -90,6 +90,7 @@ class HomeGuardService : AccessibilityService() {
     private var lastWindow: Pair<String, String>? = null
 
     private val handler = Handler(Looper.getMainLooper())
+    private val playbackWakeLock by lazy { PlaybackWakeLock(this) }
 
     /** When the screen last lit, for take-overs that are really a wake (issue #111). */
     private var screenOnAt = Long.MIN_VALUE / 2
@@ -1053,7 +1054,10 @@ class HomeGuardService : AccessibilityService() {
         instance = this
         connectedAt = SystemClock.elapsedRealtime()
         unlockPending = !GuardSetup.isUserUnlocked(this)
-        if (GuardSetup.isUserUnlocked(this)) restoreStockVisit(this)
+        if (GuardSetup.isUserUnlocked(this)) {
+            restoreStockVisit(this)
+            playbackWakeLock.update(frontByUsage()?.first)
+        }
         // Both read credential storage: bound before unlock, the guard crashed here twice and the
         // system put off its restart for 30 min, so nothing took Home at boot (1.79 to 1.81: Redmi
         // Projector 4 mt5873, Android 13, issue #684; Formovie spiderman, Android 9, issue #1213;
@@ -1510,6 +1514,7 @@ class HomeGuardService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        playbackWakeLock.release()
         if (usageThread.isInitialized()) usageThread.value.quitSafely()
         handler.removeCallbacks(refreshHomesAfterPackageChange)
         handler.removeCallbacks(removeBanner)
@@ -2145,6 +2150,7 @@ class HomeGuardService : AccessibilityService() {
         val before = lastWindow?.first
         if (isActivity(pkg, cls)) {
             lastWindow = pkg to cls
+            playbackWakeLock.update(pkg)
             if (!CecHome.active(this, pkg)) {
                 lastCecHomeUp = Long.MIN_VALUE / 2
                 handler.removeCallbacks(cecHomeHold)
