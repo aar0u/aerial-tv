@@ -2,13 +2,19 @@ name: Build APK
 
 on:
   push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
 jobs:
   build:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,18 +23,41 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
-      - run: ./gradlew testStandardReleaseUnitTest assembleStandardRelease assembleGuardRelease
-      - run: |
-          mkdir release
-          cp app/build/outputs/apk/standard/release/*.apk release/aerial-standard.apk
-          cp app/build/outputs/apk/guard/release/*.apk release/aerial-guard.apk
-      - id: build
-        run: echo "tag=build-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-      - uses: softprops/action-gh-release@v2
+      - name: Test and build APKs
+        run: ./gradlew testStandardReleaseUnitTest assembleStandardRelease assembleGuardRelease
+      - name: Sign and verify APKs
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ steps.build.outputs.tag }}
-          name: Aerial build ${{ github.run_number }}
-          prerelease: false
-          files: release/*.apk
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          : "${SIGNING_KEY:?Missing SIGNING_KEY secret}"
+          KEY_STORE_PASSWORD=$(jq -er '.password | strings | select(length > 0)' <<< "$SIGNING_KEY")
+          export KEY_STORE_PASSWORD
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          jq -er '.keystore | strings | select(length > 0)' <<< "$SIGNING_KEY" | base64 --decode > "$work/signing.keystore"
+          apksigner=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          mkdir release
+          for flavor in standard guard; do
+            "$apksigner" sign --ks "$work/signing.keystore" \
+              --ks-pass env:KEY_STORE_PASSWORD --key-pass env:KEY_STORE_PASSWORD \
+              --out "release/aerial-$flavor.apk" app/build/outputs/apk/"$flavor"/release/*.apk
+            "$apksigner" verify "release/aerial-$flavor.apk"
+          done
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          metadata=app/build/outputs/apk/standard/release/output-metadata.json
+          title="Aerial v$(jq -er '.elements[0].versionName' "$metadata") (${GITHUB_SHA:0:7})"
+          notes="Source: https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          assets=(release/aerial-standard.apk release/aerial-guard.apk)
+          if gh release view rolling > /dev/null 2>&1; then
+            gh release upload rolling "${assets[@]}" --clobber
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/rolling" -f sha="$GITHUB_SHA" -F force=true --silent
+            gh release edit rolling --title "$title" --notes "$notes" --latest
+          else
+            gh release create rolling "${assets[@]}" --target "$GITHUB_SHA" --title "$title" --notes "$notes" --latest
+          fi
